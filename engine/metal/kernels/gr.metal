@@ -728,3 +728,39 @@ kernel void gr_up_sg_q8(device const uchar* w_up [[buffer(0)]], device const flo
     }
 }
 #endif
+
+// Complete the pending FFN write per (token, hyper-connection stream).
+// Each group is eight 32-lane SIMD groups. The final dispatch clears bo
+// after ALL streams have consumed it, preserving the next fused read.
+struct CVArgs { uint n, hc, mode; float scale; };
+kernel void cv_write(device float *rows [[buffer(0)]], device const float *bo [[buffer(1)]],
+                     device const float *inj [[buffer(2)]], device const float *dir [[buffer(3)]],
+                     device const int *enabled [[buffer(4)]], constant CVArgs& a [[buffer(5)]],
+                     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[8];
+    const uint row = group.y*a.hc + group.x;
+    device float *h = rows + row*a.n;
+    float g = 2.0f / (1.0f + exp(-inj[row] / float(a.hc)));
+    float part = 0;
+    for (uint i=tid; i<a.n; i+=256) {
+        float v = fma(bo[group.y*a.n+i], g, h[i]);
+        h[i] = v;
+        part = fma(v,dir[i],part);
+    }
+    if (!*enabled) return;
+    float subtotal = simd_sum(part);
+    if (!lane) sums[sg] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+        float dot = 0;
+        for (uint i=0;i<8;i++) dot += sums[i];
+        sums[0] = a.mode ? 1.f : -a.scale*dot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=tid; i<a.n; i+=256) h[i] = fma(sums[0],dir[i],h[i]);
+}
+kernel void cv_clear(device float *bo [[buffer(0)]], constant uint& count [[buffer(1)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i<count) bo[i]=0.f;
+}

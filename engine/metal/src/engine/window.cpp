@@ -1,3 +1,4 @@
+#include "strata/kernels/cvec.hpp"
 // metal/src/engine/window.cpp - the decode window on Metal: Verifier::init/run/commit's Metal side (the one backend
 // hook, src/core/verify.cpp under STRATA_GPU_METAL).  Everything above it - the decode loop, MTP control, the serve
 // protocol, the PLE table reads, the file tier - is the shared host code.
@@ -429,6 +430,40 @@ private:
         const uint64_t b = std::min({g, u, d});
         g -= b; u -= b; d -= b;
         return (size_t) b;
+    }
+    mtl::Buffer cv_dir_, cv_flag_;
+    void steer_rows(std::vector<mtl::Dispatch>& ds, int l, int rows, const mtl::Buffer& r,
+                    const mtl::Buffer& bo, const mtl::Buffer& inj) {
+        const auto& cv = strata::kernels::cvec();
+        if (!cv.covers(l)) return;
+        if (!cv_dir_.handle) {
+            if (cv.n_embd != N || cv.hc != HC)
+                throw std::runtime_error("Metal control vector geometry mismatch");
+            size_t bytes = (cv.last+1)*size_t(N)*sizeof(float);
+            cv_dir_ = cx_->alloc(bytes);
+            cv_flag_ = cx_->wrap(const_cast<int*>(cv.on), 16384);
+            if (!cv_dir_.ptr || !cv_flag_.handle)
+                throw std::runtime_error("Metal control vector allocation failed");
+            std::memcpy(cv_dir_.ptr, cv.dir, bytes);
+            std::fprintf(stderr, "strata metal: control vector loaded, layers %d..%d, mode %d\n", cv.first, cv.last, cv.mode);
+        }
+        struct { uint32_t n, hc, mode; float scale; } a{N, HC, uint32_t(cv.mode), cv.s[l]};
+        mtl::Dispatch d;
+        d.p = P(lib_, "cv_write", {}, "cv_write");
+        d.args = {mtl::Arg::B(r), mtl::Arg::B(bo), mtl::Arg::B(inj),
+                  mtl::Arg::B(cv_dir_, size_t(l)*N*sizeof(float)), mtl::Arg::B(cv_flag_), mtl::Arg::V(a)};
+        d.grid[0] = HC;
+        d.grid[1] = rows;
+        d.tg[0] = 256;
+        nb_ = false;
+        push(ds, d);
+        uint32_t count = rows*N;
+        mtl::Dispatch clear;
+        clear.p = P(lib_, "cv_clear", {}, "cv_clear");
+        clear.args = {mtl::Arg::B(bo), mtl::Arg::V(count)};
+        clear.grid[0] = (count+255)/256;
+        clear.tg[0] = 256;
+        push(ds, clear);
     }
     int lib_ = -1, lgdn_ = -1, lqsa_ = -1, lsmp_ = -1, lple_ = -1;
     bool samp_on_ = false;
@@ -1870,6 +1905,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
     }
     loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
+    steer_rows(ds, l, ntok, R_, bo_, inj_[cur_inj_]);
     if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
 }
 
@@ -4507,6 +4543,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t oa[2] = {(uint32_t) T, N};
         D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
           (T * N + 255) / 256, 1, 256);
+        steer_rows(ds, l, T, p.R, p.bo, p.inj[ci]);
         if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
